@@ -46,18 +46,30 @@ jobs:
           python fetch_events.py > run.log 2>&1
           echo "code=$?" >> "$GITHUB_OUTPUT"
 
+      # 季節地圖的每日狀態（2026-10-26 加）。⚠️ 兩道保險缺一不可：
+      #   `if: always()`        活動抓取失敗也照跑（兩者無關）
+      #   `continue-on-error`   它自己失敗絕不能拖垮下面活動的推送
+      # 輸出接在 run.log 後面（`>>`），所以詳情一樣只在私有 repo，公開紀錄只有下面摘要那兩行。
+      - name: 季節地圖的每日狀態
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          python build_seasons.py >> run.log 2>&1 || echo "[seasons] build_seasons.py 結束碼 $?" >> run.log
+
       - name: 安全摘要（只印統計，絕不印來源名稱）
         if: always()
         run: |
-          grep -E '^\[done\]|^\[ja\]|^\[stats\] 模型使用|^\[geo\] 資料庫整體' run.log \
+          grep -E '^\[done\]|^\[ja\]|^\[stats\] 模型使用|^\[geo\] 資料庫整體|^\[seasons\]' run.log \
             || echo "(沒有摘要行，詳情請看私有 repo 的 run.log)"
 
-      - name: 把 events.json 與 run.log 推回私有 repo
+      - name: 把 events.json、季節資料與 run.log 推回私有 repo
         if: always()
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add events.json run.log
+          # places/_seasons.json 在私有 repo 裡本來就有一份，季節那步失敗時它沒變、照樣 add 得到
+          git add events.json run.log places/_seasons.json
           if git diff --cached --quiet; then
             echo "無異動"
             exit 0
