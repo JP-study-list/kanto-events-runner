@@ -69,7 +69,10 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # places/_seasons.json 在私有 repo 裡本來就有一份，季節那步失敗時它沒變、照樣 add 得到
-          git add events.json run.log places/_seasons.json
+          # seasons_src/jma_recent.json：季節推估的近年基準（單位 す-23），build_seasons.py 過期時會更新它。
+          #   不存回去的話：①「7 天最多查一次」的節流存不下來 ②它留在工作區沒 commit，
+          #   下面推送失敗要 git pull --rebase 重試時會被它擋住、整次標紅。跟著同一次推送走，不會多推。
+          git add events.json run.log places/_seasons.json seasons_src/jma_recent.json
           if git diff --cached --quiet; then
             echo "無異動"
             exit 0
