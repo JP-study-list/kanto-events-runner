@@ -3,10 +3,16 @@ name: Update Events
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 21 * * *"    # 每日 06:00 JST
+    # ⚠️ 三班是同一件事的主班＋兩個備援（2026-12-29）。GitHub 的排程會延遲也會直接丟掉：
+    #   12 月實測主班常晚 3～18 小時才開始，12/26、12/27 則整天沒被觸發。
+    #   備援班由下面的 gate 判斷「今天（JST）已經成功更新過」就不跑，所以平常一天仍然只更新一次、只建置一次。
+    # ⚠️ 不設在整點：GitHub 官方說每個整點開頭是最擁擠、最容易被丟的時段（原本是 "0 21"）。
+    - cron: "37 20 * * *"   # 主班　05:37 JST
+    - cron: "37 2 * * *"    # 備援　11:37 JST
+    - cron: "37 8 * * *"    # 備援　17:37 JST
 
 permissions:
-  models: read                # 只給備援 AI 這一項權限，其餘一律不給
+  models: read                # 只給備援 AI 這一項權限，其餘一律不給（keepalive 那個 job 自己另外要）
 
 # 三支都推同一個私有 repo 的 main，撞車時沒有任何警訊。
 # ⚠️⚠️ **這支以前沒掛，是因為它以前碰不到另外兩支**：景點那輪只跑 37 分鐘
@@ -20,9 +26,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update:
+  # 今天已經成功更新過就不跑（只管排程；手動觸發一律照跑）。
+  # 判準是私有 repo 裡 events.json 最後一次 commit：fetch_events.py 只有跑完整輪才寫 events.json，
+  # 被砍掉的那一輪不會有這個 commit。抓取標紅的那一輪 commit 訊息帶「（抓取失敗）」，備援班照樣重跑。
+  # ⚠️ 查不到（API 錯誤、PAT 過期）一律照跑：寧可多跑一次，不可以因為守門自己壞了而整天不更新。
+  gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.KANTO_PAT }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then
+            echo "手動觸發，照跑"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if ! info=$(gh api "repos/JP-study-list/kanto-events/commits?path=events.json&per_page=1" \
+                        --jq '.[0].commit.committer.date + " " + .[0].commit.message'); then
+            echo "查不到上次更新，照跑"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          when="${info%% *}"; msg="${info#* }"
+          last=$(TZ=Asia/Tokyo date -d "$when" +%F); today=$(TZ=Asia/Tokyo date +%F)
+          if [ "$last" = "$today" ] && [[ "$msg" != *"（抓取失敗）"* ]]; then
+            echo "今天（$today JST）已經成功更新過，這一班不跑"; echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "上次更新是 $last JST（$msg），照跑"; echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    # ⚠️ 兩層時限：「抓取」那一步 270 分、整個 job 300 分。**步驟逾時算 failure（紅的、會寄信），
+    # job 逾時算 cancelled（灰的、不會寄信）**——12/15 那次就是 job 的 180 分把它砍成灰的。
+    # fetch_events.py 自己還有一道 200 分的抓取預算（SOURCE_BUDGET_SEC），平常是它先收工、照常寫檔。
+    timeout-minutes: 300
     steps:
       - name: 取出私有 repo 的程式碼
         uses: actions/checkout@v4
@@ -36,6 +77,7 @@ jobs:
 
       - name: 抓取（完整輸出寫進 run.log，不進公開紀錄）
         id: fetch
+        timeout-minutes: 270
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           JINA_API_KEY:   ${{ secrets.JINA_API_KEY }}
@@ -57,14 +99,18 @@ jobs:
         run: |
           python build_seasons.py >> run.log 2>&1 || echo "[seasons] build_seasons.py 結束碼 $?" >> run.log
 
+      # ⚠️ `[health]` 是 2026-12-29 加的（fetch_events.py 的整輪健康摘要，只有數字）。
+      #   私有 repo 那邊改統計文案時要同步看這行（地雷 #19 第 2 點：兩邊沒有任何機制互相檢查）。
       - name: 安全摘要（只印統計，絕不印來源名稱）
         if: always()
         run: |
-          grep -E '^\[done\]|^\[ja\]|^\[stats\] 模型使用|^\[geo\] 資料庫整體|^\[seasons\]' run.log \
+          grep -E '^\[done\]|^\[ja\]|^\[stats\] 模型使用|^\[geo\] 資料庫整體|^\[seasons\]|^\[health\]' run.log \
             || echo "(沒有摘要行，詳情請看私有 repo 的 run.log)"
 
       - name: 把 events.json、季節資料與 run.log 推回私有 repo
         if: always()
+        env:
+          FETCH_CODE: ${{ steps.fetch.outputs.code }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -77,7 +123,10 @@ jobs:
             echo "無異動"
             exit 0
           fi
-          git commit -m "Update events $(date -u -d '+9 hours' '+%Y-%m-%d %H:%M JST')"
+          # 抓取標紅（或被步驟時限砍掉，那時 code 是空的）就在訊息上註明，gate 看到它會讓備援班重跑。
+          note=""
+          if [ "$FETCH_CODE" != "0" ]; then note="（抓取失敗）"; fi
+          git commit -m "Update events $(date -u -d '+9 hours' '+%Y-%m-%d %H:%M JST')$note"
           for i in 1 2 3; do
             if git push; then
               echo "已推回（第 $i 次嘗試）"
@@ -90,5 +139,28 @@ jobs:
       - name: 抓取若失敗，讓這次執行標紅
         if: always() && steps.fetch.outputs.code != '0'
         run: |
-          echo "結束碼 ${{ steps.fetch.outputs.code }}，詳情請看私有 repo 的 run.log"
+          echo "結束碼 ${{ steps.fetch.outputs.code }}，詳情請看私有 repo 的 run.log（[health] 那幾行）"
           exit 1
+
+  # 公開 repo 60 天沒有 commit，GitHub 就會停掉它的排程（官方規則）。這個 repo 平常幾乎不動
+  # ——10/26 到 12/27 中間 62 天沒有 commit，12/26、12/27 正好整天沒跑。
+  # 所以主班每天看一次：上次 commit 超過 45 天就推一個空的 commit。一年大約六次。
+  # ⚠️ 只有這個 job 拿得到寫入權限（contents: write），而且只能寫這個公開 repo 自己；私有 repo 照舊只靠 KANTO_PAT。
+  keepalive:
+    if: github.event_name == 'schedule' && github.event.schedule == '37 20 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          age=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          if [ "$age" -lt 45 ]; then
+            echo "上次 commit 是 $age 天前，不用"
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive（$age 天沒有 commit；公開 repo 60 天沒動靜，GitHub 會停掉排程）"
+          git push
